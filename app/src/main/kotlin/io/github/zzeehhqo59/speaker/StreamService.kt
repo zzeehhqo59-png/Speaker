@@ -14,7 +14,11 @@ import java.io.EOFException
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.SocketTimeoutException
+import java.security.MessageDigest
+import java.security.SecureRandom
 import java.util.concurrent.atomic.AtomicInteger
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
 import kotlin.concurrent.thread
 import kotlin.math.max
 
@@ -26,6 +30,7 @@ class StreamService : Service() {
         const val ACTION_STATUS = "io.github.zzeehhqo59.speaker.STATUS"
         const val EXTRA_IP = "ip"
         const val EXTRA_PIN = "pin"
+        const val EXTRA_ID = "device_id"
         const val EXTRA_VOLUME = "volume"
         const val EXTRA_MESSAGE = "message"
         const val EXTRA_CONNECTED = "connected"
@@ -38,10 +43,9 @@ class StreamService : Service() {
         @Volatile var lastStatus = "พร้อมเชื่อมต่อ"
             private set
     }
-
     @Volatile private var socket: Socket? = null
     @Volatile private var output: AudioTrack? = null
-    @Volatile private var volume = 0.85f
+    @Volatile private var gain = 0.85f
     private val generation = AtomicInteger()
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -53,105 +57,131 @@ class StreamService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
+        when(intent?.action) {
             ACTION_CONNECT -> {
                 startForeground(401, Notification.Builder(this, CHANNEL)
                     .setSmallIcon(android.R.drawable.ic_media_play)
                     .setContentTitle("Speaker")
-                    .setContentText("กำลังรับเสียงจาก Windows")
+                    .setContentText("กำลังเชื่อมต่อเสียงจาก Windows")
                     .setOngoing(true).build())
-                startReceiver(intent.getStringExtra(EXTRA_IP).orEmpty(),
-                    intent.getStringExtra(EXTRA_PIN).orEmpty())
+                startReceiver(
+                    intent.getStringExtra(EXTRA_IP).orEmpty(),
+                    intent.getStringExtra(EXTRA_PIN).orEmpty(),
+                    intent.getStringExtra(EXTRA_ID).orEmpty()
+                )
             }
             ACTION_STOP -> {
                 generation.incrementAndGet()
-                closeSocket()
+                socket?.close()
                 output?.pause()
-                updateStatus("หยุดเชื่อมต่อแล้ว", false)
+                updateStatus("ตัดการเชื่อมต่อแล้ว", false)
                 stopSelf()
             }
             ACTION_VOLUME -> {
-                volume = intent.getFloatExtra(EXTRA_VOLUME, volume).coerceIn(0f, 1f)
-                output?.setVolume(volume)
+                gain = intent.getFloatExtra(EXTRA_VOLUME,gain).coerceIn(0f,1f)
+                output?.setVolume(gain)
             }
         }
         return START_NOT_STICKY
     }
 
-    private fun startReceiver(host: String, pin: String) {
+    private fun startReceiver(host: String, pin: String, deviceId: String) {
         val id = generation.incrementAndGet()
-        closeSocket()
-        updateStatus("กำลังเชื่อมต่อ...", false, true)
-        thread(name = "SpeakerAudio", isDaemon = true) {
-            var currentSocket: Socket? = null
-            var player: AudioTrack? = null
+        socket?.close()
+        updateStatus("กำลังเชื่อมต่อ...",false,true)
+        thread(name="SpeakerAudio",isDaemon=true) {
+            var current: Socket? = null
+            var track: AudioTrack? = null
             try {
-                require(host.isNotBlank() && pin.length == 6 && pin.all(Char::isDigit)) {
-                    "IP หรือ PIN ไม่ถูกต้อง"
+                require(host.isNotBlank()) { "ยังไม่พบ IP ของคอมพิวเตอร์" }
+                val prefs = getSharedPreferences("connection", MODE_PRIVATE)
+                val storedId = prefs.getString("device_id","").orEmpty()
+                val storedKey = prefs.getString("device_key","").orEmpty()
+                val trusted = deviceId.length == 32 && deviceId == storedId && storedKey.length == 64
+                require(trusted || pin.matches(Regex("\\d{6}"))) {
+                    "จับคู่ครั้งแรกด้วย PIN 6 หลักก่อนค่ะ"
                 }
-                currentSocket = Socket()
-                socket = currentSocket
-                currentSocket.tcpNoDelay = true
-                currentSocket.connect(InetSocketAddress(host, PORT), 5000)
-                currentSocket.soTimeout = 6000
-                val input = currentSocket.getInputStream()
-                currentSocket.getOutputStream().apply {
-                    write(("PSPK/1 " + pin + "\n").toByteArray(Charsets.US_ASCII))
-                    flush()
+                current = Socket()
+                socket = current
+                current.tcpNoDelay = true
+                current.connect(InetSocketAddress(host,PORT),4000)
+                current.soTimeout = 8000
+                val input = current.getInputStream()
+                val outputStream = current.getOutputStream()
+                if (trusted) {
+                    val nonce = ByteArray(16)
+                    SecureRandom().nextBytes(nonce)
+                    val nonceHex = nonce.toHex()
+                    val mac = Mac.getInstance("HmacSHA256")
+                    mac.init(SecretKeySpec(storedKey.hexBytes(),"HmacSHA256"))
+                    val proof = mac.doFinal(nonce).toHex()
+                    outputStream.write(("PSPK/2 AUTH $nonceHex $proof\n").toByteArray(Charsets.US_ASCII))
+                } else {
+                    outputStream.write(("PSPK/2 PAIR $pin\n").toByteArray(Charsets.US_ASCII))
                 }
-                val header = readLine(input)
-                if (header == "ERR AUTH") error("PIN ไม่ถูกต้อง")
-                check(header == "OK 48000 2 16") { "รูปแบบเสียงไม่รองรับ" }
+                outputStream.flush()
+                val response = readLine(input)
+                if (response == "ERR AUTH") error("PIN หรือข้อมูลจับคู่ไม่ถูกต้อง")
+                if (trusted) {
+                    check(response == "OK 48000 2 16") { "รูปแบบเสียงไม่รองรับ" }
+                } else {
+                    check(response.startsWith("OK TOKEN ")) { "จับคู่คอมไม่สำเร็จ" }
+                    val key = response.removePrefix("OK TOKEN ")
+                    check(deviceId.length == 32 && key.matches(Regex("[0-9a-f]{64}"))) {
+                        "ข้อมูลจับคู่ไม่สมบูรณ์"
+                    }
+                    prefs.edit().putString("device_id",deviceId)
+                        .putString("device_key",key).putString("host",host).apply()
+                }
                 if (id != generation.get()) return@thread
-
-                val minSize = AudioTrack.getMinBufferSize(
-                    48000, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT)
-                check(minSize > 0) { "อุปกรณ์ไม่รองรับเสียง PCM" }
-                player = AudioTrack.Builder()
+                val minBuffer = AudioTrack.getMinBufferSize(
+                    48000,AudioFormat.CHANNEL_OUT_STEREO,AudioFormat.ENCODING_PCM_16BIT)
+                check(minBuffer > 0) { "มือถือไม่รองรับเสียง PCM" }
+                track = AudioTrack.Builder()
                     .setAudioAttributes(AudioAttributes.Builder()
                         .setUsage(AudioAttributes.USAGE_MEDIA)
                         .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
                     .setAudioFormat(AudioFormat.Builder()
-                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                         .setSampleRate(48000)
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                         .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO).build())
                     .setTransferMode(AudioTrack.MODE_STREAM)
-                    .setBufferSizeInBytes(max(minSize * 2, 38400)).build()
-                check(player.state == AudioTrack.STATE_INITIALIZED) { "เปิดเสียงไม่สำเร็จ" }
-                output = player
-                player.setVolume(volume)
-                player.play()
-                updateStatus("เชื่อมต่อแล้ว • 48 kHz Stereo", true)
+                    .setBufferSizeInBytes(max(minBuffer * 2, 38400)).build()
+                check(track.state == AudioTrack.STATE_INITIALIZED) { "เปิดระบบเสียงไม่สำเร็จ" }
+                this.output = track
+                track.setVolume(gain)
+                track.play()
+                updateStatus("เชื่อมต่อแล้ว • เสียงกำลังเล่นบนมือถือ",true)
                 val pcm = ByteArray(3840)
                 while (id == generation.get()) {
-                    var count = 0
-                    while (count < pcm.size) {
-                        val n = input.read(pcm, count, pcm.size - count)
-                        if (n < 0) throw EOFException("คอมหยุดส่งเสียง")
-                        count += n
+                    var filled = 0
+                    while (filled < pcm.size) {
+                        val n = input.read(pcm,filled,pcm.size-filled)
+                        if (n < 0) throw EOFException("คอมพิวเตอร์หยุดส่งเสียง")
+                        filled += n
                     }
-                    var written = 0
-                    while (written < pcm.size) {
-                        val n = player.write(pcm, written, pcm.size - written, AudioTrack.WRITE_BLOCKING)
-                        if (n <= 0) error("ระบบเสียงขัดข้อง: " + n)
-                        written += n
+                    var used = 0
+                    while (used < pcm.size) {
+                        val n = track.write(pcm,used,pcm.size-used,AudioTrack.WRITE_BLOCKING)
+                        if (n <= 0) error("เล่นเสียงผิดพลาด: $n")
+                        used += n
                     }
                 }
             } catch (ex: Exception) {
                 if (id == generation.get()) {
-                    val message = when (ex) {
-                        is SocketTimeoutException -> "การเชื่อมต่อหมดเวลา ตรวจสอบ IP"
-                        is java.net.ConnectException -> "ติดต่อคอมไม่ได้ ตรวจสอบ Firewall"
+                    val message = when(ex) {
+                        is SocketTimeoutException -> "หมดเวลาเชื่อมต่อ • ตรวจสอบ USB/Wi-Fi"
+                        is java.net.ConnectException -> "คอมไม่ตอบกลับ • ตรวจสอบ Firewall"
                         else -> ex.message ?: "รับเสียงไม่สำเร็จ"
                     }
-                    updateStatus(message, false)
+                    updateStatus(message,false)
                 }
             } finally {
-                try { player?.pause(); player?.flush(); player?.release() } catch (_: Exception) {}
-                try { currentSocket?.close() } catch (_: Exception) {}
+                try { track?.pause();track?.flush();track?.release() } catch(_:Exception) {}
+                try { current?.close() } catch(_:Exception) {}
                 if (id == generation.get()) {
-                    output = null
                     socket = null
+                    output = null
                     stopSelf()
                 }
             }
@@ -159,35 +189,35 @@ class StreamService : Service() {
     }
 
     private fun readLine(input: java.io.InputStream): String {
-        val bytes = ByteArrayOutputStream()
-        while (bytes.size() < 80) {
+        val stream = ByteArrayOutputStream()
+        while (stream.size() < 160) {
             val c = input.read()
-            if (c < 0) throw EOFException("คอมตัดการเชื่อมต่อ")
-            if (c == 10) return bytes.toString("US-ASCII")
-            bytes.write(c)
+            if(c < 0) throw EOFException("คอมตัดการเชื่อมต่อ")
+            if(c == 10) return stream.toString("US-ASCII")
+            stream.write(c)
         }
-        error("ข้อมูลจับคู่ยาวผิดปกติ")
+        error("การตอบกลับยาวผิดปกติ")
     }
 
-    private fun closeSocket() {
-        try { socket?.close() } catch (_: Exception) {}
-        socket = null
-    }
+    private fun ByteArray.toHex(): String = joinToString("") { "%02x".format(it.toInt() and 0xff) }
 
-    private fun updateStatus(message: String, connected: Boolean, connecting: Boolean = false) {
+    private fun String.hexBytes(): ByteArray =
+        chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+
+    private fun updateStatus(message:String, connected:Boolean, connecting:Boolean=false) {
         isConnected = connected
         isConnecting = connecting
         lastStatus = message
         sendBroadcast(Intent(ACTION_STATUS).apply {
             setPackage(packageName)
-            putExtra(EXTRA_MESSAGE, message)
-            putExtra(EXTRA_CONNECTED, connected)
+            putExtra(EXTRA_MESSAGE,message)
+            putExtra(EXTRA_CONNECTED,connected)
         })
     }
 
     override fun onDestroy() {
         generation.incrementAndGet()
-        closeSocket()
+        socket?.close()
         super.onDestroy()
     }
 }

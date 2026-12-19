@@ -4,47 +4,48 @@ import socket
 import threading
 import unittest
 
-source = Path(__file__).resolve().parents[1] / "server.py"
-spec = importlib.util.spec_from_file_location("speaker_server", source)
+p = Path(__file__).resolve().parents[1] / "server.py"
+spec = importlib.util.spec_from_file_location("speaker_server", p)
 server = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(server)
 
+CONF = {"id": "1" * 32, "key": "a1" * 32}
 
 class ProtocolTests(unittest.TestCase):
-    def test_pin(self):
-        self.assertTrue(server.validate_auth("PSPK/1 001234", "001234"))
-        self.assertFalse(server.validate_auth("PSPK/1 001235", "001234"))
-        self.assertFalse(server.validate_auth("PSPK/2 001234", "001234"))
+    def test_mac(self):
+        nonce = "f1" * 16
+        self.assertEqual(len(server.auth_mac(CONF["key"], nonce)), 64)
+        self.assertNotEqual(server.auth_mac(CONF["key"], nonce), server.auth_mac(CONF["key"], "f2"*16))
 
     def test_tone(self):
-        stop = threading.Event()
-        generator = server.tone_frames(stop)
-        self.assertEqual(len(next(generator)), server.PACKET_BYTES)
-        stop.set()
+        e = threading.Event()
+        self.assertEqual(len(next(server.tone_frames(e))), server.PACKET_BYTES)
+        e.set()
 
-    def test_good_pairing(self):
-        a, b = socket.socketpair()
-        thread = threading.Thread(target=server.handle_client,
-                                  args=(a, ("127.0.0.1", 1), "123456", True), daemon=True)
-        thread.start()
+    def communicate(self, command, expected):
+        a,b = socket.socketpair()
+        t = threading.Thread(target=server.handle_client, args=(a,("127.0.0.1",4),"123456",CONF,True), daemon=True)
+        t.start()
         with b:
             b.settimeout(3)
-            b.sendall(b"PSPK/1 123456\n")
-            self.assertEqual(server.recv_line(b), "OK 48000 2 16")
-            self.assertTrue(b.recv(server.PACKET_BYTES))
-        thread.join(timeout=2)
+            b.sendall(command + b"\n")
+            self.assertEqual(server.recv_line(b), expected)
+        t.join(timeout=2)
 
-    def test_wrong_pin(self):
-        a, b = socket.socketpair()
-        thread = threading.Thread(target=server.handle_client,
-                                  args=(a, ("127.0.0.1", 1), "123456", True), daemon=True)
-        thread.start()
-        with b:
-            b.settimeout(3)
-            b.sendall(b"PSPK/1 654321\n")
-            self.assertEqual(server.recv_line(b), "ERR AUTH")
-        thread.join(timeout=2)
+    def test_first_pairing(self):
+        self.communicate(b"PSPK/2 PAIR 123456", "OK TOKEN " + CONF["key"])
 
+    def test_authentication(self):
+        nonce = "a9" * 16
+        mac = server.auth_mac(CONF["key"], nonce)
+        self.communicate(("PSPK/2 AUTH " + nonce + " " + mac).encode(), "OK 48000 2 16")
+
+    def test_reject_bad_key(self):
+        nonce = "a9" * 16
+        self.communicate(("PSPK/2 AUTH " + nonce + " " + "0"*64).encode(), "ERR AUTH")
+
+    def test_reject_bad_pin(self):
+        self.communicate(b"PSPK/2 PAIR 000000", "ERR AUTH")
 
 if __name__ == "__main__":
     unittest.main()
