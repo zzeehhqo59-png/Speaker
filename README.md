@@ -1,41 +1,44 @@
-# Speaker — โทรศัพท์ Android เป็นลำโพงคอม Windows
+# Speaker — ใช้มือถือ Android เป็นลำโพงคอมพิวเตอร์
 
-## เวอร์ชัน 0.3.0 (ต้นแบบทดสอบ)
+เวอร์ชัน **0.2.0 (ต้นแบบ)** — ส่งเสียงที่ Windows กำลังเล่นอยู่ไปออกลำโพงมือถือผ่าน **USB Tethering** หรือ **Wi-Fi ส่วนตัว** โดยไม่ต้อง Root ไม่ต้องเปิด USB Debugging
 
-**สิ่งที่เพิ่ม:** แอป Windows มีหน้าต่างปกติแทน CMD; มือถือค้นหา Windows ผ่านเครือข่าย USB Tethering หรือ Wi-Fi โดยอัตโนมัติ; จับคู่ด้วย PIN **ครั้งแรกเท่านั้น** จากนั้นจดจำคอมและเชื่อมต่อใหม่เมื่อเปิดแอป
+## ดาวน์โหลดไฟล์ติดตั้ง
 
-### ดาวน์โหลด
-ดู GitHub **Actions** และเลือกงานที่ Build ผ่านของ commit ล่าสุด
-- **speaker-android-apk**: แตก ZIP และติดตั้ง `app-debug.apk` (Android 8.0+)
-- **speaker-windows-portable**: แตก ZIP ทั้งหมด แล้วดับเบิลคลิก `Speaker-Portable/START_SPEAKER.cmd` เพื่อเปิด **หน้าต่าง GUI** โดยไม่ติดตั้ง Python
+เข้าแท็บ [Actions](../../actions/workflows/build.yml) → เลือกรายการ Build ล่าสุดที่ผ่านทั้งหมด → เลื่อนลงไป **Artifacts**
 
-**ต้องอัปเดตทั้งสองฝั่งเป็นเวอร์ชัน 0.3** เพราะโปรโตคอลจับคู่เปลี่ยนแล้ว โปรแกรม 0.2 ใช้คู่กับ 0.3 ไม่ได้
+- **speaker-android-apk**: แตก ZIP แล้วติดตั้งไฟล์ \`app-debug.apk\` บนมือถือ Android 8.0 ขึ้นไป
+- **speaker-windows-exe**: แตก ZIP แล้วเปิด \`Speaker-Windows.exe\` บน Windows 10/11
 
-### วิธีใช้ USB
-1. เปิด Speaker Windows GUI
-2. เสียบสาย USB เชื่อมมือถือกับคอม และเปิด **USB Tethering** จากการตั้งค่ามือถือ (ต้องทำเอง Android ไม่อนุญาตให้แอปทั่วไปเปิดให้)
-3. เปิด Speaker Android → ระบบค้นหาคอมผ่านเครือข่าย USB โดยอัตโนมัติ หรือแตะ **ค้นหาคอมพิวเตอร์**
-4. ครั้งแรกเท่านั้น กรอก PIN 6 หลักที่โชว์บน Windows แล้วแตะ **จับคู่และเชื่อมต่อ**
-5. ครั้งถัดไป หากระบบเห็นคอมเครื่องเดิมที่เคยจับคู่ จะพยายามเชื่อมต่อให้อัตโนมัติระหว่างที่หน้าแอปเปิดอยู่
+ไฟล์ถูกสร้างโดย GitHub Actions และอาจไม่มีให้ดาวน์โหลดจนกว่า Build จะสำเร็จ APK เป็น debug build สำหรับทดลอง ไม่ใช่ release ที่เซ็นสำหรับเผยแพร่
 
-### Wi-Fi
-ใช้งานได้เมื่อคอมและมือถืออยู่ใน LAN ส่วนตัวเดียวกันและเครือข่ายรองรับ UDP broadcast. Windows Firewall อาจต้องอนุญาต TCP **48750** และ UDP **48751** บน Private Networks
+## วิธีเชื่อมต่อผ่านสาย USB
 
-### ข้อจำกัดสำคัญ
-- Bluetooth ยังไม่รองรับ และ **USB Tethering ต้องเปิดผ่าน Settings เอง** ไม่ใช่ USB Audio Class
-- ไม่ได้เปิดแอปอัตโนมัติทันทีที่เสียบ USB; การค้นหาอัตโนมัติทำงานเมื่อเปิดหน้า Android Speaker
-- เครือข่ายบางชนิดบล็อก UDP broadcast / Firewall; ถ้าหาไม่พบให้ตรวจค่า USB Tethering และ Windows Firewall
-- โปรโตคอลเสียงส่ง PCM **ไม่เข้ารหัส**; ใช้เฉพาะ LAN ที่เชื่อถือ
-- Windows อาจส่งเสียงออกทางลำโพงคอมไปพร้อมกัน และ USB Tethering อาจใช้ดาต้ามือถือ
-- ยังไม่มีการทดสอบเสียงจริงบนอุปกรณ์ของผู้ใช้ GitHub Build สำเร็จไม่ได้รับประกันฮาร์ดแวร์ทุกรุ่น
-- ฝั่ง Windows เก็บ pairing key ไว้ใน `%LOCALAPPDATA%\Speaker\pairing.json`, ฝั่ง Android เก็บใน private app preferences. หากข้อมูลถูกลบจะต้องจับคู่ใหม่
+1. เปิด \`Speaker-Windows.exe\` บนคอมพิวเตอร์ (ถ้า Windows Firewall ถาม ให้ยอมรับเฉพาะ Private Network ที่เชื่อถือ)
+2. เสียบสาย USB ที่ส่งข้อมูลได้เข้ามือถือ
+3. เปิดเมนู **USB Tethering / แชร์อินเทอร์เน็ตผ่าน USB** ในการตั้งค่า Android การเชื่อมต่อนี้ใช้เครือข่ายผ่านสาย ไม่ใช่ USB Audio Class
+4. หาก IP ของอะแดปเตอร์ USB ไม่ขึ้นที่หน้าต่างคอม ให้ปิดแล้วเปิด EXE ใหม่
+5. เปิดแอป Speaker บนมือถือ กรอก **IP ของคอมฝั่ง USB** และ **PIN 6 หลัก** จากหน้าต่าง EXE
+6. กดเชื่อมต่อ แล้วเล่นเพลงหรือวิดีโอใน Windows
 
-### สำหรับนักพัฒนา
-- Android Kotlin, Jetpack Compose, foreground service, AudioTrack PCM16 stereo 48k
-- Windows Python, Tkinter GUI, SoundCard WASAPI loopback, bundled embedded CPython
-- UDP Discovery/1 port 48751; TCP PSPK/2 port 48750
-- จับคู่ครั้งแรก PIN สร้าง token 256-bit สำหรับเครื่องที่เคยจับคู่ แล้วใช้ HMAC-SHA256 nonce สำหรับการเชื่อมต่อครั้งถัดไป
-- Protocol tests: `python -m unittest discover -s desktop/tests -v`
-- Android: `./gradlew assembleDebug`
+วิธี Wi-Fi: คอมและมือถืออยู่ในเครือข่ายส่วนตัวเดียวกัน แล้วใช้ IP LAN ของคอมแทน USB
 
-App ID ยังคงเป็น `io.github.zzeehhqo59.speaker` และ versionCode เพิ่มเป็น 3
+## คำเตือนและข้อจำกัด
+
+- ตอนนี้ยัง **ไม่รองรับ Bluetooth** 
+- สัญญาณเสียงยัง **ไม่มีการเข้ารหัส**; ห้ามใช้กับ Wi-Fi สาธารณะหรือเครือข่ายที่ไม่ไว้ใจ
+- การแชร์อินเทอร์เน็ตผ่าน USB อาจใช้ดาต้ามือถือบนคอมโดยไม่ตั้งใจ
+- เสียงอาจดังทั้งจากลำโพงคอมและมือถือเพราะจับเสียงด้วย Windows WASAPI loopback
+- ความหน่วงและความเข้ากันได้กับไดรเวอร์แต่ละเครื่องยังต้องทดสอบจริง
+- **ผ่าน Build ไม่ได้แปลว่าทดสอบเสียงจริงระหว่างคอมกับมือถือผ่านแล้ว**
+
+## สำหรับนักพัฒนา
+
+- Android: Kotlin / Jetpack Compose / foreground media playback service / AudioTrack
+- Windows: Python, SoundCard (WASAPI loopback), NumPy, psutil; สร้าง EXE ด้วย PyInstaller
+- Transport: TCP port 48750, PIN 6 หลักเปลี่ยนทุกครั้งที่เปิดโปรแกรม, 48 kHz stereo PCM16
+- Android build: \`./gradlew assembleDebug\`
+- ทดสอบ protocol: \`python -m unittest discover -s desktop/tests -v\`
+- ถ้าไม่ใช้ EXE: ติดตั้ง Python 3 แล้วเปิด \`desktop/start_windows.bat\`
+- เสียงทดสอบ: \`Speaker-Windows.exe --test-tone\` ใน Command Prompt
+
+รหัสแอปเดิม \`io.github.zzeehhqo59.speaker\` ถูกเก็บไว้ เพื่อให้สามารถอัปเดตทับแอป Speaker เดิมได้

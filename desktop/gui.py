@@ -1,169 +1,219 @@
-"""Speaker 0.3 — simple Windows graphical interface."""
+"""Speaker: Windows user interface shown in default browser (localhost only)."""
+from __future__ import annotations
+import json
+import os
+from pathlib import Path
+import queue
+import re
 import subprocess
 import sys
 import threading
-import queue
-import re
-import tkinter as tk
-from tkinter import ttk, messagebox
-from pathlib import Path
+import time
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-BG="#0d1727"; CARD="#17283b"; FG="#f8fafc"; DIM="#b5c5d5"; GREEN="#5ee0b4"; BLUE="#9ac3ff"
-IP_PATTERN=re.compile(r"^IP (\d{1,3}(?:\.\d{1,3}){3}) \[(.*)\]$")
-FONT="Segoe UI"
+ROOT = Path(__file__).resolve().parent
+HOST = "127.0.0.1"
+PORT = 48752
+IP_LINE = re.compile(r"^IP (\d{1,3}(?:\.\d{1,3}){3}) \[(.*)\]$")
+STATE = {"status":"กำลังเปิดโปรแกรม...", "ip":"", "pin":"", "ips":[], "logs":[],
+         "ready":False,"connected":False}
+LOCK = threading.Lock()
+PROCESS = None
 
-class App(tk.Tk):
-    def __init__(self):
-        super().__init__()
-        self.title("Speaker — ลำโพงมือถือ")
-        self.geometry("730x620")
-        self.minsize(670,565)
-        self.configure(bg=BG)
-        self.protocol("WM_DELETE_WINDOW", self.close)
-        self.proc=None
-        self.events=queue.Queue()
-        self.ips=[]
-        self.pin=tk.StringVar(value="กำลังเริ่ม...")
-        self.status=tk.StringVar(value="กำลังเปิดระบบ")
-        self.address=tk.StringVar(value="กำลังตรวจหา...")
-        self._build()
-        self.after(140,self._poll)
-        self.after(300,self.start)
+def rank(row):
+    ip, label = row
+    text = label.lower()
+    return (int(ip.startswith("169.254.")), -int("usb" in text or "rndis" in text),
+            -int("wi-fi" in text or "ethernet" in text), ip)
 
-    def _label(self,parent,text,size=11,color=FG,bold=False):
-        return tk.Label(parent,text=text,bg=parent.cget("bg"),fg=color,
-                        font=(FONT,size,"bold" if bold else "normal"),anchor="w",
-                        justify="left")
+def update_line(line):
+    with LOCK:
+        STATE["logs"].append(line)
+        STATE["logs"] = STATE["logs"][-150:]
+        match = IP_LINE.fullmatch(line)
+        if match:
+            row = [match.group(1),match.group(2)]
+            STATE["ips"].append(row)
+            STATE["ips"].sort(key=rank)
+            available = [item for item in STATE["ips"] if not item[0].startswith("169.254.")]
+            STATE["ip"] = available[0][0] if available else ""
+        elif line.startswith("PIN "):
+            STATE["pin"] = line[4:]
+        elif line == "READY":
+            STATE["status"] = "พร้อมใช้งาน • กำลังรอมือถือเชื่อมต่อ"
+            STATE["ready"] = True
+        elif line.startswith("CLIENT "):
+            STATE["status"] = "มือถือกำลังเชื่อมต่อ..."
+        elif line.startswith("PAIRED "):
+            STATE["status"] = "จับคู่มือถือเรียบร้อย"
+        elif line.startswith("STREAMING "):
+            STATE["status"] = "เชื่อมต่อแล้ว • กำลังส่งเสียงไปยังมือถือ"
+            STATE["connected"] = True
+        elif line == "DISCONNECTED":
+            STATE["status"] = "กำลังรอมือถือเชื่อมต่อ"
+            STATE["connected"] = False
+        elif line == "AUTH_FAILED":
+            STATE["status"] = "PIN ไม่ถูกต้อง • ตรวจสอบรหัสบนหน้าจอ"
+        elif line.startswith("STREAM_ERROR "):
+            STATE["status"] = "ส่งเสียงไม่สำเร็จ • เปิดรายละเอียดเพื่อตรวจสอบ"
+            STATE["connected"] = False
+        elif line.startswith("FATAL "):
+            STATE["status"] = "เปิดระบบรับเสียงไม่ได้: " + line[6:]
+            STATE["ready"] = False
 
-    def _build(self):
-        container=tk.Frame(self,bg=BG,padx=24,pady=20)
-        container.pack(fill="both",expand=True)
-        self._label(container,"Speaker",26,FG,True).pack(anchor="w")
-        self._label(container,"ใช้มือถือเป็นลำโพงสำหรับคอมพิวเตอร์",12,DIM).pack(anchor="w",pady=(1,18))
-        top=tk.Frame(container,bg=CARD,padx=19,pady=16)
-        top.pack(fill="x")
-        self._label(top,"สถานะการเชื่อมต่อ",11,DIM).pack(anchor="w")
-        tk.Label(top,textvariable=self.status,bg=CARD,fg=GREEN,
-                 font=(FONT,16,"bold"),anchor="w",wraplength=625).pack(fill="x",pady=(3,10))
-        self._label(top,"หลังเสียบ USB และเปิด USB Tethering โปรแกรมจะตรวจหา IP ให้",10,DIM).pack(anchor="w")
-        mids=tk.Frame(container,bg=BG)
-        mids.pack(fill="x",pady=(16,15))
-        for col in range(2): mids.grid_columnconfigure(col,weight=1,uniform="same")
-        left=tk.Frame(mids,bg=CARD,padx=16,pady=16)
-        left.grid(row=0,column=0,sticky="nsew",padx=(0,6))
-        right=tk.Frame(mids,bg=CARD,padx=16,pady=16)
-        right.grid(row=0,column=1,sticky="nsew",padx=(6,0))
-        self._label(left,"IP ของคอมพิวเตอร์",12,DIM,True).pack(anchor="w")
-        tk.Label(left,textvariable=self.address,bg=CARD,fg=FG,
-                 font=(FONT,17,"bold"),anchor="w").pack(fill="x",pady=(13,14))
-        ttk.Button(left,text="คัดลอก IP",command=lambda:self.copy(self.address.get())).pack(anchor="w")
-        self._label(right,"PIN สำหรับจับคู่ครั้งแรก",12,DIM,True).pack(anchor="w")
-        tk.Label(right,textvariable=self.pin,bg=CARD,fg=FG,
-                 font=("Consolas",24,"bold"),anchor="w").pack(fill="x",pady=(5,8))
-        ttk.Button(right,text="คัดลอก PIN",command=lambda:self.copy(self.pin.get())).pack(anchor="w")
-        actions=tk.Frame(container,bg=BG)
-        actions.pack(fill="x",pady=(0,15))
-        ttk.Button(actions,text="เริ่มใหม่ / ค้นหา USB",command=self.start).pack(side="left")
-        ttk.Button(actions,text="หยุดส่งเสียง",command=self.stop).pack(side="left",padx=9)
-        ttk.Button(actions,text="ดูข้อมูลทางเทคนิค",command=self.debug).pack(side="right")
-        helpbox=tk.Frame(container,bg=CARD,padx=18,pady=14)
-        helpbox.pack(fill="x")
-        self._label(helpbox,"วิธีใช้งาน",14,FG,True).pack(anchor="w")
-        for line in [
-            "1   เปิดแอป Speaker บนมือถือ",
-            "2   ต่อสาย USB แล้วเปิด 'แชร์อินเทอร์เน็ตผ่าน USB' ที่มือถือ",
-            "3   ครั้งแรกกรอก PIN เพื่อจับคู่ จากนั้นครั้งต่อไปแอปจะจำคอมให้",
-            "4   กดค้นหาและเชื่อมต่อในมือถือ แล้วเปิดเพลงจากคอม"
-        ]: self._label(helpbox,line,11,DIM).pack(anchor="w",pady=4)
-        self._label(container,"ใช้เฉพาะเครือข่ายส่วนตัว • ไม่รองรับ Bluetooth • เสียงยังไม่เข้ารหัส",
-                    9,DIM).pack(anchor="w",pady=(14,0))
+def monitor(proc):
+    try:
+        for line in proc.stdout:
+            update_line(line.strip())
+    except Exception as exc:
+        update_line("FATAL " + str(exc))
+    finally:
+        with LOCK:
+            if PROCESS is proc:
+                STATE["ready"] = False
+                STATE["connected"] = False
+                STATE["status"] = "โปรแกรมส่งเสียงหยุดทำงาน"
 
-    def copy(self,text):
-        if not text or text in ("กำลังเริ่ม...","กำลังตรวจหา...","ไม่พบเครือข่าย"): return
-        self.clipboard_clear()
-        self.clipboard_append(text)
+def start_sender():
+    global PROCESS
+    if PROCESS and PROCESS.poll() is None:
+        PROCESS.terminate()
+        try: PROCESS.wait(timeout=3)
+        except subprocess.TimeoutExpired: PROCESS.kill()
+    with LOCK:
+        STATE.update({"status":"กำลังค้นหา USB / Wi-Fi...", "ip":"", "pin":"",
+                      "ips":[], "ready":False, "connected":False})
+    python = Path(sys.executable).with_name("python.exe")
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        proc = subprocess.Popen([str(python), "-u", str(ROOT/"server.py")],
+            cwd=str(ROOT),stdout=subprocess.PIPE,stderr=subprocess.STDOUT,
+            text=True,encoding="utf-8",errors="replace",creationflags=flags)
+        PROCESS = proc
+        threading.Thread(target=monitor,args=(proc,),daemon=True).start()
+    except Exception as exc:
+        update_line("FATAL " + str(exc))
 
-    def start(self):
-        self.stop(quiet=True)
-        self.ips=[]
-        self.address.set("กำลังตรวจหา...")
-        self.pin.set("กำลังเริ่ม...")
-        self.status.set("กำลังเริ่มระบบ...")
-        python=Path(sys.executable).with_name("python.exe")
-        source=Path(__file__).resolve().parent/"server.py"
-        try:
-            self.proc=subprocess.Popen([str(python),"-u",str(source)],
-                cwd=str(source.parent),stdout=subprocess.PIPE,stderr=subprocess.STDOUT,
-                text=True,encoding="utf-8",errors="replace",
-                creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
-            proc=self.proc
-            threading.Thread(target=self.reader,args=(proc,),daemon=True).start()
-        except Exception as exc:
-            self.status.set("เริ่มโปรแกรมไม่สำเร็จ: "+str(exc))
+def stop_sender():
+    global PROCESS
+    proc = PROCESS
+    PROCESS = None
+    if proc and proc.poll() is None:
+        proc.terminate()
+    with LOCK:
+        STATE.update({"status":"หยุดการส่งเสียงแล้ว", "ready":False,"connected":False})
 
-    def reader(self,proc):
-        try:
-            for line in proc.stdout:
-                self.events.put((proc,line.strip()))
-        except Exception as exc:
-            self.events.put((proc,"FATAL "+str(exc)))
-        self.events.put((proc,"PROCESS_EXIT"))
+PAGE = r'''<!doctype html>
+<html lang="th"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Speaker • ลำโพงมือถือ</title>
+<style>
+:root{font-family:system-ui,"Segoe UI",Tahoma,sans-serif;color-scheme:dark}
+*{box-sizing:border-box}body{margin:0;background:#0c1625;color:#f5f9fc}
+main{max-width:850px;margin:0 auto;padding:30px 22px}
+header{display:flex;align-items:center;gap:12px;margin-bottom:24px}
+.logo{display:grid;place-items:center;background:#163c3c;color:#72efc2;border-radius:19px;width:60px;height:60px;font-size:30px}
+h1{font-size:29px;margin:0}h2{font-size:18px;margin:0 0 10px}
+.sub{font-size:14px;color:#aabbd2;margin:5px 0 0}
+.card{border:1px solid #2d4058;border-radius:18px;padding:22px;background:#19283b;margin-bottom:16px}
+.status{font-size:19px;font-weight:700;color:#73e6b6;margin:10px 0}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+.number{font-size:32px;font-weight:750;letter-spacing:.5px;margin:8px 0 18px;overflow-wrap:anywhere}
+.secondary{font-size:14px;color:#b5c5d7}
+button{background:#70e5bd;color:#09201b;border:0;border-radius:11px;padding:12px 18px;font:700 14px inherit;cursor:pointer;font-weight:700;min-height:44px}
+button:hover{filter:brightness(1.09)}button.other{background:#32465d;color:#f8fafc}
+.actions{display:flex;flex-wrap:wrap;gap:10px;margin:14px 0 20px}
+.step{display:flex;gap:15px;margin:14px 0;align-items:flex-start;line-height:1.45}
+.step b{display:grid;place-items:center;min-width:30px;height:30px;background:#273e56;border-radius:9px;color:#89efd0}
+details{font-size:13px}pre{white-space:pre-wrap;font-size:12px;line-height:1.6;max-height:220px;overflow:auto;background:#0c1625;padding:12px;border-radius:12px}
+.warning{font-size:12px;color:#9cb1ca}
+@media(max-width:600px){.grid{grid-template-columns:1fr}.number{font-size:27px}main{padding:20px 14px}}
+</style></head><body><main>
+<header><div class="logo">♫</div><div><h1>Speaker</h1><p class="sub">ใช้มือถือ Android เป็นลำโพงคอมพิวเตอร์</p></div></header>
+<section class="card">
+<div class="secondary">สถานะการเชื่อมต่อ</div><div class="status" id="status">กำลังเริ่ม...</div>
+<div class="secondary">เปิดโปรแกรมนี้ไว้ แล้วใช้แอป Speaker บนมือถือค้นหาคอมพิวเตอร์</div>
+</section>
+<div class="grid">
+<section class="card"><div class="secondary">IP ของคอม (เมื่อจำเป็น)</div>
+<div class="number" id="ip">กำลังค้นหา...</div><button class="other" onclick="copyText('ip')">คัดลอก IP</button></section>
+<section class="card"><div class="secondary">รหัสจับคู่ PIN • ใช้แค่ครั้งแรก</div>
+<div class="number" id="pin">------</div><button class="other" onclick="copyText('pin')">คัดลอก PIN</button></section>
+</div>
+<div class="actions"><button onclick="act('restart')">↻ เริ่มใหม่ / ตรวจหา USB</button>
+<button class="other" onclick="act('stop')">หยุดการส่งเสียง</button></div>
+<section class="card"><h2>วิธีใช้ ง่าย ๆ 4 ขั้นตอน</h2>
+<div class="step"><b>1</b><span>เปิดแอป <strong>Speaker</strong> บนมือถือ</span></div>
+<div class="step"><b>2</b><span>เสียบสาย USB แล้วเปิด <strong>แชร์อินเทอร์เน็ตผ่าน USB</strong> ในการตั้งค่ามือถือ</span></div>
+<div class="step"><b>3</b><span>แอปบนมือถือจะค้นหาคอมให้อัตโนมัติ • ครั้งแรกกรอก PIN เพื่อจับคู่</span></div>
+<div class="step"><b>4</b><span>ต่อไปเปิดทั้งสองฝั่ง แล้วให้แอปเชื่อมต่อคอมที่จดจำไว้โดยอัตโนมัติ</span></div>
+</section>
+<details class="card"><summary>รายละเอียดทางเทคนิค (สำหรับแก้ปัญหา)</summary>
+<pre id="logs">ไม่มีข้อมูล</pre></details>
+<p class="warning">ระบบต้องเปิด USB Tethering ด้วยตนเอง • เสียงไม่เข้ารหัส • ใช้เฉพาะเครือข่ายส่วนตัว • ไม่รองรับ Bluetooth</p>
+</main><script>
+async function refresh(){
+ try{const r=await fetch('/api/status',{cache:'no-store'});const s=await r.json();
+ for(const key of ['status','pin','ip'])document.getElementById(key).textContent=s[key] || (key==='ip'?'ยังไม่พบ IP':'------');
+ document.getElementById('logs').textContent=(s.logs||[]).join('\n');
+ }catch(e){document.getElementById('status').textContent='ไม่สามารถติดต่อโปรแกรมบนคอมได้';}
+}
+async function act(name){try{await fetch('/api/'+name,{method:'POST',headers:{'X-Speaker-Action':'true'}});await refresh()}catch(e){alert('สั่งงานไม่ได้: '+e.message)}}
+async function copyText(id){const value=document.getElementById(id).textContent;try{await navigator.clipboard.writeText(value)}catch(e){alert('ไม่สามารถคัดลอกอัตโนมัติได้')}}
+refresh();setInterval(refresh,1200);
+</script></body></html>'''
 
-    def _poll(self):
-        for _ in range(100):
-            try: proc,line=self.events.get_nowait()
-            except queue.Empty: break
-            if proc is not self.proc: continue
-            if line.startswith("IP "):
-                match=IP_PATTERN.match(line)
-                if match:
-                    ip,label=match.groups()
-                    if not ip.startswith("169.254."): self.ips.append((ip,label))
-                    self.choose_ip()
-            elif line.startswith("PIN "): self.pin.set(line[4:])
-            elif line=="READY": self.status.set("พร้อมใช้งาน • รอมือถือเชื่อมต่อ")
-            elif line.startswith("PAIRED "): self.status.set("จับคู่มือถือสำเร็จแล้ว")
-            elif line.startswith("STREAMING "): self.status.set("เชื่อมต่อแล้ว • กำลังส่งเสียง")
-            elif line=="DISCONNECTED": self.status.set("รอมือถือเชื่อมต่ออีกครั้ง")
-            elif line.startswith("AUTH_FAILED"): self.status.set("รหัสจับคู่ไม่ถูกต้อง")
-            elif line.startswith("STREAM_ERROR"): self.status.set("ส่งเสียงไม่สำเร็จ • ตรวจสอบรายละเอียด")
-            elif line.startswith("FATAL"): self.status.set(line)
-            elif line=="PROCESS_EXIT": self.status.set("โปรแกรมหยุดทำงาน")
-            if line!="PROCESS_EXIT":
-                if not hasattr(self,"history"): self.history=[]
-                self.history.append(line)
-                self.history=self.history[-160:]
-        self.after(140,self._poll)
+class Handler(BaseHTTPRequestHandler):
+    def send_data(self, content, content_type):
+        data=content.encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type",content_type)
+        self.send_header("Content-Length",str(len(data)))
+        self.send_header("Cache-Control","no-store")
+        self.send_header("X-Content-Type-Options","nosniff")
+        self.end_headers()
+        self.wfile.write(data)
 
-    def choose_ip(self):
-        def priority(x):
-            ip,label=x
-            l=label.lower()
-            return (-int("usb" in l or "rndis" in l or "ethernet" in l),-int("wi-fi" in l),ip)
-        if self.ips:
-            self.ips.sort(key=priority)
-            self.address.set(self.ips[0][0])
-        else: self.address.set("ไม่พบเครือข่าย")
+    def do_GET(self):
+        if self.path == "/":
+            return self.send_data(PAGE,"text/html; charset=utf-8")
+        if self.path == "/api/status":
+            with LOCK: output=json.dumps(STATE,ensure_ascii=False)
+            return self.send_data(output,"application/json; charset=utf-8")
+        self.send_error(404)
 
-    def debug(self):
-        win=tk.Toplevel(self)
-        win.title("Speaker — ข้อมูลทางเทคนิค")
-        win.geometry("670x420")
-        text=tk.Text(win,bg=BG,fg=FG,font=("Consolas",10),wrap="word")
-        text.pack(fill="both",expand=True)
-        text.insert("1.0","\n".join(getattr(self,"history",[]) or ["ยังไม่มีข้อมูล"]))
-        text.configure(state="disabled")
+    def do_POST(self):
+        if self.headers.get("X-Speaker-Action") != "true":
+            return self.send_error(403)
+        if self.headers.get("Origin") not in (None,"http://127.0.0.1:"+str(PORT)):
+            return self.send_error(403)
+        if self.path == "/api/restart":
+            start_sender()
+        elif self.path == "/api/stop":
+            stop_sender()
+        else:
+            return self.send_error(404)
+        self.send_data('{"ok":true}',"application/json")
 
-    def stop(self,quiet=False):
-        proc=self.proc
-        self.proc=None
-        if proc and proc.poll() is None:
-            proc.terminate()
-        if not quiet: self.status.set("หยุดส่งเสียงแล้ว")
+    def log_message(self,*args):
+        pass
 
-    def close(self):
-        self.stop(quiet=True)
-        self.destroy()
+def main():
+    start_sender()
+    try:
+        httpd=ThreadingHTTPServer((HOST,PORT),Handler)
+    except OSError as exc:
+        print("Cannot open Speaker interface:",exc,file=sys.stderr)
+        stop_sender()
+        return 1
+    webbrowser.open("http://127.0.0.1:"+str(PORT)+"/")
+    try:
+        httpd.serve_forever()
+    finally:
+        stop_sender()
+        httpd.server_close()
+    return 0
 
 if __name__=="__main__":
-    App().mainloop()
+    sys.exit(main())
